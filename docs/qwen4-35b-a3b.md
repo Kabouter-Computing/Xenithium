@@ -100,9 +100,10 @@ Totals of the FP8 checkpoint, by tensor category:
 
 Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`,
 the folder the ready-to-run download makes; for a checkpoint baked elsewhere point `XEN_MODEL` at it),
-`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`). A settings file of another
-name whose `XEN_MODEL` names the same folder (one named after the folder) offers these presets too. The two-card
-preset drafts
+`qwen4-35b-a3b.tp4.env` (four cards, `XEN_Q38_TP=4`), `qwen4-35b-a3b.tp2.env` (two cards) and
+`qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`). A settings file of another
+name whose `XEN_MODEL` names the same folder (one named after the folder) offers these presets too. The two-card and
+four-card presets draft
 with the DFlash 2 block drafter at `~/models/Qwen4-35B-A3B-DFlash2`, reading the attention's input
 (`XEN_DRAFTER_FEATURE=attention-input`, the input it was trained on); without that folder set `XEN_DRAFTER_MODEL=` and
 `XEN_MTP=self` to draft with the checkpoint's own MTP layer.
@@ -111,6 +112,16 @@ On one card every expert fits in VRAM (15.5 GiB of int4 blobs); the one-card pre
 (4 slots of the full context) instead, so about 2,000 experts, the least used by the hot ranking, stay in pinned host
 RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back into its free pages. Once the pool is
 full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
+
+On four cards the preset splits the KV by tokens (`XEN_KV_SPLIT=tokens`): the two cards that share a kv head each
+store every other token, a quarter of the KV per card and about 1.75x the tokens per GiB of the two-card setup. Every
+expert stays in VRAM (about 3.9 GiB per card) and `XEN_MOE_CPU=off`: the MoE CPU path is refused at TP4, where the
+experts are 32-column quarters. The prompt's attention runs the split's SIMD kWhole kernel, with rows split between
+the cards by owner; `--qsa-prefill xmx` is refused with the split, because the integer-XMX prefill kernel is built for
+whole kv heads on a card. The FP8 checkpoint's experts run W8A16 only and refuse steps wider than 32 rows, so the
+preset sets `XEN_STEP_ROWS=32` (int4 users can raise it to the 64-row TP4 default). The split's two-level softmax
+merge — the pair's `merge_send` plus `pair_combine` — rounds differently from one card's: a small, deliberate numerics
+change.
 
 The published FP8 checkpoint has its own presets: `models/presets/qwen4-35b-a3b-fp8.env` (the checkpoint at
 `~/models/Qwen4-35B-A3B-FP8`) and `qwen4-35b-a3b-fp8.tp2.env` (two cards, every expert in VRAM). They take the two-card
@@ -123,15 +134,22 @@ are refused. For the checkpoint's numbers at their highest precision set `XEN_KV
 ```
 ./build/xenithium-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
 ./build/xenithium-server --model ~/models/Qwen4-35B-A3B-FP8 --tp 2 --mtp self ...      # FP8 as published
+XEN_Q38_TP=4 scripts/start-server.sh                                                  # .tp4 preset: --tp 4 --kv-split tokens
 ```
 
-KV per token per card at TP2 (11 QSA layers with the MTP layer, bf16 indexer cache):
+KV per token per card at TP2 and, in the last row, at TP4 with the KV split by tokens (11 QSA layers with the MTP
+layer, bf16 indexer cache):
 
-| `--kv` | bytes / token / card | tokens in 11 GiB |
+| setup / `--kv` | bytes / token / card | tokens in 11 GiB |
 |---|---:|---:|
-| `bf16` | 11,968 | 0.99 M |
-| `int8` | 6,424 | 1.84 M |
-| `int8-v4` | 5,148 | 2.29 M |
+| TP2 `bf16` | 11,968 | 0.99 M |
+| TP2 `int8` | 6,424 | 1.84 M |
+| TP2 `int8-v4` | 5,148 | 2.29 M |
+| TP4 tokens split, `int8-v4` | 2,926 (about 2.9 KiB) | 4.04 M |
+
+At the tokens split the stored K/V is a quarter per card, while the indexer's compressed keys stay replicated on both
+cards of a kv head so the selected tokens match (704 bytes/token over the 11 layers, included in the 2,926 above).
+That is about 1.75x the tokens per GiB of the two-card setup, as the `XEN_KV_SPLIT` setting describes.
 
 The GDN state adds about 32 MB per slot per card.
 
@@ -186,5 +204,5 @@ The prompt path's held-out perplexity is the same in both (2.7977).
 | `xenithium-test-gdn` | 16 / 32 heads, the TP2 card dims, segments, 8-row trees and rows |
 | `xenithium-test-moe` | 256 experts, top-8, inter 512: one card, TP, rows, W4A8, rotated |
 | `xenithium-test-moe-fp8` | the FP8 expert kernels bit-exact against the host reference with their rounding points (decode and rows, one card and each TP2 half, every finite code), and the MoE block end to end on synthetic banks and, with `XEN_FP8_CKPT=DIR`, a real layer's and the MTP layer's experts |
-| `xenithium-test-qsa` | group 8 against the host references (decode, trees, prefill tilings) over int8, bf16 and int8-v4, Flash-Next's 12 / 6 digests unchanged |
+| `xenithium-test-qsa` | group 8 against the host references (decode, trees, prefill tilings) over int8, bf16 and int8-v4, plus the four-card tokens-split group-8 instances (split decode and rows, group-8 trees, the heads-split shape still refused), Flash-Next's 12 / 6 digests unchanged |
 | `xenithium-test-chat`, `xenithium-test-tokenizer` | the renderer, tokenizer and parser against the checkpoint's own encoder and detector (`tests/data/*_qwen4.json`) |

@@ -2006,7 +2006,7 @@ int main() {
       tp.s.rot = true;
       test_a8(f, tp, "qwen4 dims, TP, rotated");
     }
-    if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
+    if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (Flash-Next: 160 columns per card; Qwen4: 128)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);
       tp4.s.tp = true;
@@ -2015,6 +2015,11 @@ int main() {
       tp4_wide.s.rows_cap = k::kMoeRows;
       test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
+      // Qwen4-35B-A3B: inter 512, 256 experts top-8; TP4 gives 128 columns per card (the kHalf down-piece)
+      Model q4tp = make_model(2048, 512, 512, 256, 8, 10, 13u);
+      q4tp.s.tp = true;
+      test_cards(f4, q4tp, "qwen4 dims, TP4");
+      for (int M : {1, 37, 300}) test_rows_quad(f4, q4tp, "qwen4 dims, TP4", M);
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
     }

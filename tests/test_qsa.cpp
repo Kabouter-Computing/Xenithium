@@ -1199,8 +1199,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // split: the KV split by tokens (the two-level merge: attn held to a bound; each card's half pages == one card's rows at
 // the positions it owns); its prefill instance walks a row's whole half and sends the states itself (p0 0: a row
 // without a token on one side).
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false) {
-  const Model m = make_int_model(2560, 29);
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false,
+                     const Model &m = make_int_model(2560, 29)) {
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
   std::uniform_int_distribution<int> xi(-4, 4);
@@ -1978,6 +1978,35 @@ void test_tree_refusals(xenithium::Fabric &f, const Model &m) {
   free_card(f, d);
 }
 
+// The TP4 shape gates with Qwen4's 16 q / 2 kv heads (grp 8): make_card gives card 0 the shape
+// QsaShape{2048, 16, 2, 4, 0, 1e-6f, i8v4, split}. The heads split has lgrp 4 and no attn_kv_g<4>, so
+// qsa_decode must refuse it; the tokens split attends with all 8 heads of the kv head and must pass.
+// A real four-card step (all cards launch) is needed for the split's pair mailboxes to complete.
+bool refused_shape(xenithium::Fabric &f4, const Model &m8) {
+  auto run = [&](k::QsaKvSplit split) {
+    const bool tokens = split == k::QsaKvSplit::tokens;
+    std::vector<Card> d;
+    for (int c = 0; c < 4; ++c) d.push_back(make_card(f4, c, m8, 4, k::QsaKv::i8v4, 1, false, 0, kCap, tokens));
+    link_cards(d);
+    const int32_t zero = 0;
+    for (auto &x : d) {
+      x.q->memset(x.x, 0, 4ull * m8.s.hidden * 2);
+      x.q->memcpy(x.pos, &zero, 4).wait();
+      x.sc.pair_parity = 0;
+    }
+    bool refused = false;
+    try {
+      for (auto &x : d) k::qsa_decode(*x.q, x.s, 4, x.x, x.w, x.c, x.rope, k::QsaStep{x.pos, 4}, x.sc, &x.wire, 0, x.out);
+      for (auto &x : d) x.q->wait_and_throw();
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    for (auto &x : d) free_card(f4, x);
+    return refused;
+  };
+  return run(k::QsaKvSplit::heads) && !run(k::QsaKvSplit::tokens);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- QsaStep:every
@@ -2026,6 +2055,8 @@ int main() {
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
     if (section("select")) test_select(f);
     const Model model = make_model(2560, 21);
+    const Model m8 = make_model(2048, 31, 16);            // Qwen4's group of 8 q heads per kv head, also at four cards
+    const Model im8_rows = make_int_model(2048, 29, 16);  // integer data for the group-8 four-card prefill
     if (section("decode")) {
       test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
       test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
@@ -2066,6 +2097,15 @@ int main() {
       test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true);
       test_rows_cards(f4, k::QsaKv::i8, 0, 300, true);  // from position 0: its row has no token on side 1 (empty states still cross)
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
+      // Qwen4-35B-A3B: 16 q / 2 kv heads, grp 8, four cards with the KV split by tokens (the group-8 split instance)
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_cards_split(f4, m8, kv, "group 8");
+      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true, im8_rows);
+      test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true, im8_rows);
+      test_rows_cards(f4, k::QsaKv::i8, 0, 300, true, im8_rows);  // p0 0: side-1 empty states cross
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4})
+        test_trees(f4, 4, m8, kv, {3000, 16400}, "group 8 trees, KV split by tokens", true);
+      expect(refused_shape(f4, m8),
+             "four cards, group 8: the heads split (lgrp 4) is refused, the tokens split (grp 8) passes the shape gate");
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
     }
@@ -2087,7 +2127,6 @@ int main() {
     // cards: one kv head and its 8 q heads each)
     // (sections g8, g8-trees, g8-rows)
     {
-      const Model m8 = make_model(2048, 31, 16);
       const char *t8 = "group 8 (h 2048, 16 q / 2 kv heads)";
       if (section("g8")) {
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m8, kv, t8);

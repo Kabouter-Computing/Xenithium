@@ -1814,13 +1814,16 @@ int main() {
       test_tree8(f, make_model(2048, 8, 16, 42), "qwen4 TP2 card dims (h 2048, 8 key / 16 value heads)");
       for (int M : {1, 64, 300}) test_rows(f, qwen4, "qwen4 dims", M);
     }
-    if (loader.size() >= 4) {  // TP4 (4 key / 12 value heads per card)
+    if (loader.size() >= 4) {  // TP4 (model dims: 4 key / 12 value heads per card; Qwen4: 4 / 8)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       test_cards(f4, model, "model dims");
       Model swish = model;
       swish.s.swish = true;
       test_cards(f4, swish, "model dims, swish gate");
       for (int M : {64, 300}) test_rows(f4, model, "model dims", M);
+      // Qwen4-35B-A3B: hidden 2048, 16 key / 32 value heads (4 / 8 per card), sigmoid gate
+      test_cards(f4, make_model(2048, 16, 32, 43), "qwen4 dims");
+      test_tree8(f, make_model(2048, 4, 8, 44), "qwen4 TP4 card dims (h 2048, 4 key / 8 value heads)");
     } else {
       std::printf("[SKIP] four-card GDN: %zu card(s) visible\n", loader.size());
     }
